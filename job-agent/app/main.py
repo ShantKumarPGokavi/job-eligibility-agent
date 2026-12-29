@@ -1,47 +1,33 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+import hmac
+import os
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 
-from app.api.routes import router
-from app.config import settings
-from app.services.matcher import DuplicateJobError, MatcherError
-from app.services.resume_parser import ResumeParseError
+from app.routes import router as agent_router  # adjust module/symbol name to match your file
 
-app = FastAPI(title=settings.app_name)
-app.include_router(router)
+
+def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+    expected = os.getenv("AGENT_API_KEY", "")
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="API key is not configured.",
+        )
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Key.",
+        )
+
+
+app = FastAPI()
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
+def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.exception_handler(ResumeParseError)
-async def resume_parse_error(
-    request: Request,
-    exc: ResumeParseError,
-) -> JSONResponse:
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
-
-
-@app.exception_handler(DuplicateJobError)
-async def duplicate_job_error(
-    request: Request,
-    exc: DuplicateJobError,
-) -> JSONResponse:
-    return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-
-@app.exception_handler(MatcherError)
-async def matcher_error(
-    request: Request,
-    exc: MatcherError,
-) -> JSONResponse:
-    return JSONResponse(status_code=502, content={"detail": str(exc)})
-
-
-@app.exception_handler(ValueError)
-async def input_error(
-    request: Request,
-    exc: ValueError,
-) -> JSONResponse:
-    return JSONResponse(status_code=400, content={"detail": str(exc)})
+app.include_router(
+    agent_router,
+    dependencies=[Depends(require_api_key)],
+)
