@@ -1,268 +1,421 @@
-﻿from typing import Any, Literal, TypedDict
-from urllib import request as urlrequest
-import json
+from typing import Any, Literal, TypedDict
+from uuid import uuid4
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
-from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
-from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.db import finalize_audit, get_audit, payload_hash, upsert_audit
-
-
-class CoverNotePacket(BaseModel):
-    cover_note: str = Field(description="Concise 3-5 sentence note citing ONLY matched_skills.")
-    risk_flags: list[str] = Field(default_factory=list)
+from app.db import (
+    checkpointer,
+    edit_audit,
+    finalize_audit,
+    get_audit,
+    payload_hash,
+    upsert_audit,
+)
+from app.llm import get_llm
+from app.schemas import (
+    ApplicationPacket,
+    ApplicationPayload,
+    FitAssessment,
+    RequirementExtraction,
+)
 
 
 class AgentState(TypedDict, total=False):
     thread_id: str
+    checkpoint_thread: str
     payload_hash: str
+    payload: dict[str, Any]
     resume_skills: list[str]
     job_title: str
     company: str
     job_requirements: list[str]
+    requirements: list[str]
     matched_skills: list[str]
     missing_skills: list[str]
     score: float
+    rationale: str
     packet: dict[str, Any]
     decision: dict[str, Any]
     status: str
     submission_ref: str | None
+    retry_count: int
+    retry_stage: str
+    last_error: str
+    fallback_used: bool
 
 
-def _score_node(state: AgentState) -> AgentState:
-    resume = {s.strip().lower(): s.strip() for s in state["resume_skills"] if s.strip()}
-    reqs = [r.strip() for r in state["job_requirements"] if r.strip()]
+def _gate_node(state: AgentState) -> AgentState:
+    payload = ApplicationPayload.model_validate(state["payload"])
+    return {
+        "payload": payload.model_dump(mode="json"),
+        "resume_skills": payload.resume_skills,
+        "job_title": payload.job_title,
+        "company": payload.company,
+        "job_requirements": payload.job_requirements,
+        "status": "processing",
+        "retry_count": 0,
+    }
 
-    matched = [r for r in reqs if r.lower() in resume]
-    missing = [r for r in reqs if r.lower() not in resume]
-    score = round(len(matched) / len(reqs), 2) if reqs else 0.0
 
+def _hash_node(state: AgentState) -> AgentState:
+    p_hash = payload_hash(state["payload"])
+    checkpoint_id = state.get("checkpoint_thread") or f"{state['thread_id']}:{p_hash[:12]}"
     upsert_audit(
         thread_id=state["thread_id"],
+        checkpoint_id=checkpoint_id,
+        company=state["company"],
+        job_title=state["job_title"],
+        score=0,
+        status="processing",
+        p_hash=p_hash,
+        payload=state["payload"],
+    )
+    return {"payload_hash": p_hash, "checkpoint_thread": checkpoint_id}
+
+
+def _extract_requirements_node(state: AgentState) -> AgentState:
+    try:
+        extracted = get_llm().extract_requirements(
+            state["job_title"],
+            state["company"],
+            state["job_requirements"],
+        )
+        if not isinstance(extracted, RequirementExtraction):
+            raise TypeError("LLM returned an invalid requirement extraction")
+        allowed = {item.casefold() for item in state["job_requirements"]}
+        if any(item.casefold() not in allowed for item in extracted.requirements):
+            raise ValueError("LLM added a requirement not present in the input")
+        return {
+            "requirements": extracted.requirements,
+            "retry_count": 0,
+            "last_error": "",
+        }
+    except Exception as exc:
+        return {
+            "retry_count": state.get("retry_count", 0) + 1,
+            "retry_stage": "extract_requirements",
+            "last_error": str(exc),
+        }
+
+
+def _score_fit_node(state: AgentState) -> AgentState:
+    try:
+        assessment = get_llm().score_fit(
+            state["resume_skills"],
+            state["requirements"],
+        )
+        if not isinstance(assessment, FitAssessment):
+            raise TypeError("LLM returned an invalid fit assessment")
+        resume = {item.casefold() for item in state["resume_skills"]}
+        required = {item.casefold() for item in state["requirements"]}
+        matched = {item.casefold() for item in assessment.matched_skills}
+        missing = {item.casefold() for item in assessment.missing_skills}
+        if matched & missing or matched | missing != required:
+            raise ValueError("LLM matched/missing skills are not a complete partition")
+        if not matched.issubset(resume):
+            raise ValueError("LLM claimed skills absent from locked resume facts")
+        score = round(len(matched) / len(required), 4) if required else 0
+        return {
+            "matched_skills": assessment.matched_skills,
+            "missing_skills": assessment.missing_skills,
+            "score": score,
+            "rationale": assessment.rationale,
+            "retry_count": 0,
+            "last_error": "",
+        }
+    except Exception as exc:
+        return {
+            "retry_count": state.get("retry_count", 0) + 1,
+            "retry_stage": "score_fit",
+            "last_error": str(exc),
+        }
+
+
+def _validate_packet_node(state: AgentState) -> AgentState:
+    try:
+        draft = ApplicationPacket(
+            company=state["company"],
+            job_title=state["job_title"],
+            score=state["score"],
+            matched_skills=state["matched_skills"],
+            missing_skills=state["missing_skills"],
+            cover_note=(
+                f"Your requirements align with my documented skills in "
+                f"{', '.join(state['matched_skills']) or 'none of the listed areas'}."
+            ),
+            risk_flags=state["missing_skills"],
+        )
+        packet = get_llm().validate_packet(draft)
+        if not isinstance(packet, ApplicationPacket):
+            raise TypeError("LLM returned an invalid application packet")
+        if (
+            packet.company != draft.company
+            or packet.job_title != draft.job_title
+            or packet.score != draft.score
+            or packet.matched_skills != draft.matched_skills
+            or packet.missing_skills != draft.missing_skills
+        ):
+            raise ValueError("LLM changed deterministic packet facts")
+        return {
+            "packet": packet.model_dump(mode="json"),
+            "retry_count": 0,
+            "last_error": "",
+            "status": "pending_approval",
+            "fallback_used": False,
+        }
+    except Exception as exc:
+        return {
+            "retry_count": state.get("retry_count", 0) + 1,
+            "retry_stage": "validate_packet",
+            "last_error": str(exc),
+        }
+
+
+def _route_after_llm(state: AgentState) -> str:
+    if not state.get("last_error"):
+        return "continue"
+    if state["retry_count"] <= get_settings().max_retries:
+        return state["retry_stage"]
+    return "fallback"
+
+
+def _deterministic_fallback_node(state: AgentState) -> AgentState:
+    requirements = state.get("requirements") or state["job_requirements"]
+    resume = {item.casefold(): item for item in state["resume_skills"]}
+    matched = [item for item in requirements if item.casefold() in resume]
+    missing = [item for item in requirements if item.casefold() not in resume]
+    score = round(len(matched) / len(requirements), 4) if requirements else 0
+    packet = ApplicationPacket(
         company=state["company"],
         job_title=state["job_title"],
         score=score,
-        status="scored",
-        p_hash=state["payload_hash"],
+        matched_skills=matched,
+        missing_skills=missing,
+        cover_note=(
+            f"Documented skills matching this role: {', '.join(matched) or 'none'}."
+        ),
+        risk_flags=missing + ["LLM validation unavailable; human review required."],
     )
-    return {"matched_skills": matched, "missing_skills": missing, "score": score}
-
-
-def _route_after_score(state: AgentState) -> Literal["auto_reject", "draft_packet"]:
-    min_score = get_settings().min_score
-    return "draft_packet" if state["score"] >= min_score else "auto_reject"
-
-
-def _auto_reject_node(state: AgentState) -> AgentState:
-    finalize_audit(
-        thread_id=state["thread_id"],
-        status="auto_rejected",
-        approved=False,
-        reviewer_note=f"Score {state['score']} below threshold {get_settings().min_score}.",
-    )
-    return {"status": "auto_rejected"}
-
-
-def _draft_packet_node(state: AgentState) -> AgentState:
-    settings = get_settings()
-    packet: dict[str, Any] = {
-        "company": state["company"],
-        "job_title": state["job_title"],
-        "score": state["score"],
-        "matched_skills": state["matched_skills"],
-        "missing_skills": state["missing_skills"],
-        "cover_note": "",
-        "risk_flags": [],
+    return {
+        "requirements": requirements,
+        "matched_skills": matched,
+        "missing_skills": missing,
+        "score": score,
+        "packet": packet.model_dump(mode="json"),
+        "status": "pending_approval",
+        "fallback_used": True,
     }
 
-    if settings.groq_api_key:
-        llm = ChatGroq(
-            api_key=settings.groq_api_key,
-            model=settings.groq_model,
-            temperature=0.2,
-        ).with_structured_output(CoverNotePacket)
-        result = llm.invoke(
-            [
-                SystemMessage(
-                    content=(
-                        "Draft a factual cover note citing ONLY matched_skills. "
-                        "Never claim missing_skills as experience. List missing_skills in risk_flags."
-                    )
-                ),
-                HumanMessage(
-                    content=json.dumps(
-                        {
-                            "company": state["company"],
-                            "job_title": state["job_title"],
-                            "matched_skills": state["matched_skills"],
-                            "missing_skills": state["missing_skills"],
-                        }
-                    )
-                ),
-            ]
-        )
-        packet["cover_note"] = result.cover_note
-        packet["risk_flags"] = result.risk_flags or state["missing_skills"]
-    else:
-        packet["cover_note"] = (
-            f"Matched {', '.join(state['matched_skills']) or 'none'} for {state['job_title']} at {state['company']}."
-        )
-        packet["risk_flags"] = state["missing_skills"]
 
+def _pending_review_node(state: AgentState) -> AgentState:
     upsert_audit(
         thread_id=state["thread_id"],
+        checkpoint_id=state["checkpoint_thread"],
         company=state["company"],
         job_title=state["job_title"],
         score=state["score"],
         status="pending_approval",
         p_hash=state["payload_hash"],
-        packet=packet,
+        payload=state["payload"],
+        packet=state["packet"],
     )
-    return {"packet": packet, "status": "pending_approval"}
+    return {"status": "pending_approval"}
 
 
-def _human_review_node(state: AgentState) -> AgentState:
-    decision = interrupt(
-        {
-            "action": "submit_job_application",
-            "thread_id": state["thread_id"],
-            "packet": state["packet"],
-        }
-    )
-    approved = bool(decision.get("approved", False))
-    note = decision.get("reviewer_note")
+def _review_node(state: AgentState) -> AgentState:
+    decision = interrupt({
+        "action": "approve_or_reject",
+        "thread_id": state["thread_id"],
+        "payload_hash": state["payload_hash"],
+        "packet": state["packet"],
+    })
     return {
-        "decision": {"approved": approved, "note": note},
-        "status": "approved" if approved else "rejected",
+        "decision": decision,
+        "status": "approved" if decision.get("approved") else "rejected",
     }
 
 
-def _route_after_review(state: AgentState) -> Literal["execute_submission", "reject_end"]:
-    return "execute_submission" if state.get("decision", {}).get("approved") else "reject_end"
+def _route_after_review(state: AgentState) -> Literal["approved", "rejected"]:
+    return "approved" if state.get("decision", {}).get("approved") else "rejected"
 
 
-def _execute_submission_node(state: AgentState) -> AgentState:
-    settings = get_settings()
-    ref = f"sub_{state['thread_id'][:12]}"
-
-    if settings.submit_webhook_url:
-        body = json.dumps(
-            {
-                "thread_id": state["thread_id"],
-                "submission_ref": ref,
-                "packet": state["packet"],
-                "decision": state["decision"],
-            }
-        ).encode("utf-8")
-        req = urlrequest.Request(
-            settings.submit_webhook_url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Idempotency-Key": state["thread_id"],
-            },
-            method="POST",
-        )
-        with urlrequest.urlopen(req, timeout=15) as resp:
-            if resp.status >= 400:
-                raise RuntimeError(f"Webhook failed with HTTP {resp.status}")
-
-    finalize_audit(
-        thread_id=state["thread_id"],
-        status="submitted",
-        approved=True,
-        reviewer_note=state.get("decision", {}).get("note"),
-        submission_ref=ref,
-    )
-    return {"status": "submitted", "submission_ref": ref}
-
-
-def _reject_end_node(state: AgentState) -> AgentState:
-    finalize_audit(
-        thread_id=state["thread_id"],
-        status="rejected",
-        approved=False,
-        reviewer_note=state.get("decision", {}).get("note"),
-    )
-    return {"status": "rejected"}
-
-
-def _build_graph(checkpointer: PostgresSaver):
+def _build_graph(saver: Any):
     builder = StateGraph(AgentState)
-    builder.add_node("score", _score_node)
-    builder.add_node("auto_reject", _auto_reject_node)
-    builder.add_node("draft_packet", _draft_packet_node)
-    builder.add_node("human_review", _human_review_node)
-    builder.add_node("execute_submission", _execute_submission_node)
-    builder.add_node("reject_end", _reject_end_node)
+    builder.add_node("gate", _gate_node)
+    builder.add_node("hash_payload", _hash_node)
+    builder.add_node("extract_requirements", _extract_requirements_node)
+    builder.add_node("score_fit", _score_fit_node)
+    builder.add_node("validate_packet", _validate_packet_node)
+    builder.add_node("fallback", _deterministic_fallback_node)
+    builder.add_node("pending_review", _pending_review_node)
+    builder.add_node("review", _review_node)
+    builder.add_edge(START, "gate")
+    builder.add_edge("gate", "hash_payload")
+    builder.add_edge("hash_payload", "extract_requirements")
+    builder.add_conditional_edges(
+        "extract_requirements",
+        _route_after_llm,
+        {
+            "continue": "score_fit",
+            "extract_requirements": "extract_requirements",
+            "fallback": "fallback",
+        },
+    )
+    builder.add_conditional_edges(
+        "score_fit",
+        _route_after_llm,
+        {
+            "continue": "validate_packet",
+            "score_fit": "score_fit",
+            "fallback": "fallback",
+        },
+    )
+    builder.add_conditional_edges(
+        "validate_packet",
+        _route_after_llm,
+        {
+            "continue": "pending_review",
+            "validate_packet": "validate_packet",
+            "fallback": "fallback",
+        },
+    )
+    builder.add_edge("fallback", "pending_review")
+    builder.add_edge("pending_review", "review")
+    builder.add_conditional_edges(
+        "review",
+        _route_after_review,
+        {"approved": END, "rejected": END},
+    )
+    return builder.compile(checkpointer=saver)
 
-    builder.add_edge(START, "score")
-    builder.add_conditional_edges("score", _route_after_score)
-    builder.add_edge("auto_reject", END)
-    builder.add_edge("draft_packet", "human_review")
-    builder.add_conditional_edges("human_review", _route_after_review)
-    builder.add_edge("execute_submission", END)
-    builder.add_edge("reject_end", END)
 
-    return builder.compile(checkpointer=checkpointer)
-
-
-def run_agent(thread_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    uri = get_settings().database_url
-    p_hash = payload_hash(payload)
-    config = {"configurable": {"thread_id": thread_id}}
-
-    with PostgresSaver.from_conn_string(uri) as checkpointer:
-        checkpointer.setup()
-        graph = _build_graph(checkpointer)
-        state_in: AgentState = {
-            "thread_id": thread_id,
-            "payload_hash": p_hash,
-            **payload,
-        }
-        result = graph.invoke(state_in, config=config)
+def run_agent(thread_id: str, payload: ApplicationPayload) -> dict[str, Any]:
+    validated = ApplicationPayload.model_validate(payload)
+    p_hash = payload_hash(validated.model_dump(mode="json"))
+    checkpoint_id = f"{thread_id}:{p_hash[:12]}"
+    config = {"configurable": {"thread_id": checkpoint_id}}
+    with checkpointer() as saver:
+        graph = _build_graph(saver)
+        result = graph.invoke(
+            {
+                "thread_id": thread_id,
+                "checkpoint_thread": checkpoint_id,
+                "payload": validated.model_dump(mode="json"),
+            },
+            config=config,
+        )
         snapshot = graph.get_state(config)
-
-    interrupts = [item.value for task in snapshot.tasks for item in task.interrupts]
-    status = "pending_approval" if interrupts else result.get("status", "completed")
+    interrupts = [
+        item.value
+        for task in snapshot.tasks
+        for item in task.interrupts
+    ]
     return {
         "thread_id": thread_id,
-        "status": status,
+        "status": result.get("status", "pending_approval"),
+        "payload_hash": p_hash,
         "score": result.get("score"),
         "packet": result.get("packet"),
         "interrupts": interrupts,
+        "fallback_used": result.get("fallback_used", False),
     }
 
 
-def approve_agent(thread_id: str, approved: bool, reviewer_note: str | None) -> dict[str, Any]:
+def resume_agent(
+    thread_id: str,
+    expected_hash: str,
+    approved: bool,
+    reviewer_note: str | None,
+) -> dict[str, Any]:
     audit = get_audit(thread_id)
-    if not audit:
-        return {"error": "not_found", "thread_id": thread_id}
-    if audit["status"] in ("submitted", "rejected", "auto_rejected"):
-        return {
-            "error": "conflict",
-            "thread_id": thread_id,
-            "current_status": audit["status"],
-        }
+    if audit is None:
+        raise KeyError(thread_id)
+    if audit["payload_hash"] != expected_hash:
+        raise ValueError("payload_hash mismatch")
+    desired_status = "approved" if approved else "rejected"
+    if audit["status"] == desired_status and bool(audit["approved"]) is approved:
+        return audit
+    if audit["status"] != "pending_approval":
+        raise RuntimeError(f"Application already finalized as {audit['status']}")
 
-    uri = get_settings().database_url
-    config = {"configurable": {"thread_id": thread_id}}
-
-    with PostgresSaver.from_conn_string(uri) as checkpointer:
-        graph = _build_graph(checkpointer)
+    config = {"configurable": {"thread_id": audit["checkpoint_id"]}}
+    with checkpointer() as saver:
+        graph = _build_graph(saver)
         result = graph.invoke(
-            Command(resume={"approved": approved, "reviewer_note": reviewer_note}),
+            Command(resume={
+                "approved": approved,
+                "reviewer_note": reviewer_note,
+            }),
             config=config,
         )
+    final = finalize_audit(
+        thread_id=thread_id,
+        expected_hash=expected_hash,
+        status=desired_status,
+        approved=approved,
+        reviewer_note=reviewer_note,
+        submission_ref=(
+            result.get("submission_ref") or f"sub_{thread_id[:12]}"
+            if approved
+            else None
+        ),
+    )
+    return final or {"thread_id": thread_id, "status": desired_status}
 
-    return {
-        "thread_id": thread_id,
-        "status": result.get("status"),
-        "submission_ref": result.get("submission_ref"),
-        "decision": result.get("decision"),
-    }
+
+def edit_agent(
+    thread_id: str,
+    expected_hash: str,
+    payload: ApplicationPayload,
+) -> dict[str, Any]:
+    validated = ApplicationPayload.model_validate(payload)
+    data = validated.model_dump(mode="json")
+    new_hash = payload_hash(data)
+    checkpoint_id = f"{thread_id}:{new_hash[:12]}:{uuid4().hex[:6]}"
+    current = get_audit(thread_id)
+    if current is None:
+        raise KeyError(thread_id)
+    if (
+        current["payload_hash"] == new_hash
+        and current["payload"] == data
+        and expected_hash
+        in {current["payload_hash"], current.get("previous_payload_hash")}
+    ):
+        return current
+    if current["payload_hash"] != expected_hash:
+        raise ValueError("payload_hash mismatch")
+    if current["status"] != "pending_approval":
+        raise RuntimeError(f"Application cannot be edited in status {current['status']}")
+    edited = edit_audit(thread_id, expected_hash, data, new_hash, checkpoint_id)
+    if edited is None:
+        raise KeyError(thread_id)
+    if edited["payload_hash"] != new_hash:
+        raise ValueError("payload_hash mismatch")
+    if edited["status"] != "editing":
+        if edited["payload_hash"] == new_hash and edited["payload"] == data:
+            return edited
+        raise RuntimeError(f"Application cannot be edited in status {edited['status']}")
+    return run_agent(thread_id, validated)
+
+
+def process_resume_action(
+    thread_id: str,
+    action: str,
+    expected_hash: str,
+    reviewer_note: str | None = None,
+    edited_payload: ApplicationPayload | None = None,
+) -> dict[str, Any]:
+    if action == "edit":
+        if edited_payload is None:
+            raise ValueError("edited_payload is required for edit")
+        return edit_agent(thread_id, expected_hash, edited_payload)
+    if action not in {"approve", "reject"}:
+        raise ValueError(f"Unsupported action: {action}")
+    return resume_agent(
+        thread_id,
+        expected_hash,
+        approved=action == "approve",
+        reviewer_note=reviewer_note,
+    )
