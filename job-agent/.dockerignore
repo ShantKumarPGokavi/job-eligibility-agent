@@ -1,9 +1,10 @@
 .env
 .env.*
 artifacts/
-tests/
 .git/
 .github/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+*.sqlite
+*.db
